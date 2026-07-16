@@ -1,15 +1,16 @@
 /**
  * Express server for the Bird Knowledge Agent chat UI.
- * Deliberately un-instrumented — no vendor tracing wiring.
  */
 
 import "dotenv/config";
+import "./tracing.js";
 import express from "express";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { UserFacingError } from "./agent/errors.js";
 import { runPipeline } from "./agent/pipeline.js";
 import { ChatRequestSchema } from "./agent/schemas.js";
+import { shutdownTracing } from "./tracing.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -58,4 +59,17 @@ app.listen(PORT, () => {
   if (!process.env.ANTHROPIC_API_KEY) {
     console.warn("[server] ANTHROPIC_API_KEY is not set — chat requests will fail.");
   }
+});
+
+async function shutdown(signal: NodeJS.Signals): Promise<void> {
+  console.log(`[server] received ${signal}; shutting down tracing.`);
+  await shutdownTracing();
+  process.exit(0);
+}
+
+process.once("SIGINT", (signal) => {
+  void shutdown(signal);
+});
+process.once("SIGTERM", (signal) => {
+  void shutdown(signal);
 });

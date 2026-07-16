@@ -1,7 +1,7 @@
 {
   "name": "bird-knowledge-agent",
   "version": "1.0.0",
-  "description": "Multi-stage bird knowledge agent with chat UI — intentionally un-instrumented instrumentation target",
+  "description": "Multi-stage bird knowledge agent with chat UI and Arize AX tracing",
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/server.ts",
