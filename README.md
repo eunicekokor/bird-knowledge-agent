@@ -6,12 +6,11 @@ Wikipedia APIs.
 
 **Purpose:** a realistic, multi-step LLM application — multiple Claude calls,
 real tool calls, and authentic LLM-application pitfalls — that serves as a
-**clean target for observability / tracing instrumentation**. This repo ships
-**with no vendor tracing SDKs or auto-instrumentation** on purpose.
+target for observability / tracing instrumentation experiments.
 
 Sibling of [`grocery-nutrition-agent`](../grocery-nutrition-agent) (Python /
 FastAPI), but here: **TypeScript**, chat-first, hybrid bird data, fixed
-pipeline, **no tracing**.
+pipeline, with Arize AX tracing available when credentials are configured.
 
 ---
 
@@ -77,8 +76,35 @@ cp .env.example .env
 |---|---|---|
 | `ANTHROPIC_API_KEY` | Yes | Anthropic API key |
 | `PORT` | No | Server port (default `3000`) |
+| `ARIZE_SPACE_ID` | No | Arize AX Space ID. Required only to enable tracing |
+| `ARIZE_API_KEY` | No | Arize AX API key. Required only to enable tracing |
+| `ARIZE_PROJECT_NAME` | No | Arize project name (default `bird-knowledge-agent`) |
+| `ARIZE_TRACING_ENABLED` | No | Set to `false` to force-disable tracing |
+| `ARIZE_OTEL_ENDPOINT` | No | OTLP traces endpoint (default US: `https://otlp.arize.com/v1/traces`) |
 
 No Wikipedia API key is required.
+
+### Arize AX tracing
+
+Tracing is disabled unless both `ARIZE_SPACE_ID` and `ARIZE_API_KEY` are set.
+When enabled, the app sends OpenTelemetry traces to Arize AX with OpenInference
+span kinds:
+
+```
+bird.pipeline          AGENT
+  → stage_classify     CHAIN
+    → anthropic.messages.create  LLM
+  → stage_research     CHAIN
+    → anthropic.messages.create  LLM
+    → tool.lookup_bird_kb        TOOL
+    → tool.search_wikipedia      TOOL
+  → stage_verify       CHAIN
+  → stage_compose      CHAIN
+    → anthropic.messages.create  LLM
+```
+
+For EU or CA Arize spaces, set `ARIZE_OTEL_ENDPOINT` to the matching regional
+endpoint shown in `.env.example`.
 
 ### 3. Run
 
@@ -164,8 +190,8 @@ flip `active`.
 
 ---
 
-## Not yet instrumented
+## Instrumentation
 
-This app intentionally contains **no** tracing / spans / exporter dependencies or
-wiring. Use it as a baseline when testing instrumentation agents or skills
-against a realistic multi-stage LLM pipeline.
+The app includes credential-gated Arize AX tracing using OpenTelemetry and
+OpenInference semantic conventions. Without Arize credentials, it remains usable
+as a local demo and logs that tracing is disabled.

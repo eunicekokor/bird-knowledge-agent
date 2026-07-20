@@ -7,7 +7,6 @@
  *   3. stage_verify    — cross-check vs curated KB → VerifiedFacts (DETERMINISTIC)
  *   4. stage_compose   — write the final answer → BirdAnswer      (Claude)
  *
- * Intentionally un-instrumented — no vendor tracing wiring.
  */
 
 import type Anthropic from "@anthropic-ai/sdk";
@@ -40,6 +39,15 @@ import {
     type VerifiedFacts,
 } from "./schemas.js";
 import { CLASSIFY_TOOLS, COMPOSE_TOOLS, RESEARCH_TOOLS, dispatchTool } from "./tools.js";
+import {
+    OpenInferenceSpanKind,
+    setInput,
+    setLlmAttributes,
+    setOutput,
+    setToolName,
+    traced,
+    tracedSync,
+} from "./tracing.js";
 
 const HISTORY_TURNS = 6;
 
@@ -95,15 +103,41 @@ export async function runToolLoop(
 ): Promise<ToolLoopResult> {
   const messages: MessageParam[] = [{ role: "user", content: userMessage }];
   const toolCalls: ToolCallSummary[] = [];
+  let iteration = 0;
 
   while (true) {
-    const response = await client.messages.create({
-      model: MODEL,
-      max_tokens: maxTokens,
-      system,
-      tools: tools.length > 0 ? tools : undefined,
-      messages,
-    });
+    iteration += 1;
+    const response = await traced(
+      "anthropic.messages.create",
+      OpenInferenceSpanKind.LLM,
+      {
+        "bird.loop.iteration": iteration,
+        "bird.tools.available": tools.map((tool) => tool.name),
+      },
+      async (span) => {
+        setInput(span, {
+          system,
+          messages,
+          tools: tools.map((tool) => tool.name),
+        });
+        const message = await client.messages.create({
+          model: MODEL,
+          max_tokens: maxTokens,
+          system,
+          tools: tools.length > 0 ? tools : undefined,
+          messages,
+        });
+        setLlmAttributes(span, {
+          model: MODEL,
+          promptTokens: message.usage.input_tokens,
+          completionTokens: message.usage.output_tokens,
+          totalTokens: message.usage.input_tokens + message.usage.output_tokens,
+          finishReason: message.stop_reason,
+        });
+        setOutput(span, message.content);
+        return message;
+      },
+    );
 
     const textBlocks = response.content
       .filter((b: ContentBlock): b is TextBlock => b.type === "text")
@@ -123,7 +157,20 @@ export async function runToolLoop(
         console.log(
           `[pipeline] tool_call: ${block.name}(${JSON.stringify(input).slice(0, 120)})`,
         );
-        const result = await dispatchTool(block.name, input);
+        const result = await traced(
+          `tool.${block.name}`,
+          OpenInferenceSpanKind.TOOL,
+          {
+            "bird.tool.id": block.id,
+          },
+          async (span) => {
+            setToolName(span, block.name);
+            setInput(span, input);
+            const toolResult = await dispatchTool(block.name, input);
+            setOutput(span, toolResult);
+            return toolResult;
+          },
+        );
         toolCalls.push({
           name: block.name,
           input,
@@ -162,7 +209,16 @@ export async function stageClassify(
   message: string,
   history: ChatTurn[],
 ): Promise<{ plan: QueryPlan; step: StageStep }> {
-  const userMessage = `Recent chat history:
+  return traced(
+    "stage_classify",
+    OpenInferenceSpanKind.CHAIN,
+    {
+      "bird.stage": "classify",
+      "bird.history.turn_count": history.length,
+    },
+    async (span) => {
+      setInput(span, { message, history });
+      const userMessage = `Recent chat history:
 ${formatHistory(history)}
 
 Current user question:
@@ -170,27 +226,33 @@ ${message}
 
 Extract a QueryPlan JSON object.`;
 
-  const { text, toolCalls } = await runToolLoop(
-    client,
-    CLASSIFY_SYSTEM,
-    userMessage,
-    CLASSIFY_TOOLS,
-  );
-  const data = parseJsonOutput(text, "classify");
-  const plan = QueryPlanSchema.parse(data);
+      const { text, toolCalls } = await runToolLoop(
+        client,
+        CLASSIFY_SYSTEM,
+        userMessage,
+        CLASSIFY_TOOLS,
+      );
+      const data = parseJsonOutput(text, "classify");
+      const plan = QueryPlanSchema.parse(data);
 
-  return {
-    plan,
-    step: {
-      stage: "classify",
-      summary: `intent=${plan.intent}; species=[${plan.species.join(", ")}]${
-        plan.comparison_targets.length
-          ? `; compare=[${plan.comparison_targets.join(", ")}]`
-          : ""
-      }`,
-      tool_calls: toolCalls,
+      const result = {
+        plan,
+        step: {
+          stage: "classify",
+          summary: `intent=${plan.intent}; species=[${plan.species.join(", ")}]${
+            plan.comparison_targets.length
+              ? `; compare=[${plan.comparison_targets.join(", ")}]`
+              : ""
+          }`,
+          tool_calls: toolCalls,
+        },
+      };
+      span.setAttribute("bird.intent", plan.intent);
+      span.setAttribute("bird.species", plan.species);
+      setOutput(span, result);
+      return result;
     },
-  };
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -202,31 +264,47 @@ export async function stageResearch(
   plan: QueryPlan,
   message: string,
 ): Promise<{ facts: BirdFacts; step: StageStep }> {
-  const userMessage = `User question: ${message}
+  return traced(
+    "stage_research",
+    OpenInferenceSpanKind.CHAIN,
+    {
+      "bird.stage": "research",
+      "bird.intent": plan.intent,
+      "bird.species": plan.species,
+    },
+    async (span) => {
+      setInput(span, { message, plan });
+      const userMessage = `User question: ${message}
 
 QueryPlan:
 ${JSON.stringify(plan, null, 2)}
 
 Use tools to gather facts, then return BirdFacts JSON.`;
 
-  const { text, toolCalls } = await runToolLoop(
-    client,
-    RESEARCH_SYSTEM,
-    userMessage,
-    RESEARCH_TOOLS,
-  );
-  const data = parseJsonOutput(text, "research");
-  const facts = BirdFactsSchema.parse(data);
+      const { text, toolCalls } = await runToolLoop(
+        client,
+        RESEARCH_SYSTEM,
+        userMessage,
+        RESEARCH_TOOLS,
+      );
+      const data = parseJsonOutput(text, "research");
+      const facts = BirdFactsSchema.parse(data);
 
-  const toolNames = [...new Set(toolCalls.map((t) => t.name))];
-  return {
-    facts,
-    step: {
-      stage: "research",
-      summary: `gathered ${facts.facts.length} facts via [${toolNames.join(", ") || "no tools"}]`,
-      tool_calls: toolCalls,
+      const toolNames = [...new Set(toolCalls.map((t) => t.name))];
+      const result = {
+        facts,
+        step: {
+          stage: "research",
+          summary: `gathered ${facts.facts.length} facts via [${toolNames.join(", ") || "no tools"}]`,
+          tool_calls: toolCalls,
+        },
+      };
+      span.setAttribute("bird.facts.count", facts.facts.length);
+      span.setAttribute("bird.tools.called", toolNames);
+      setOutput(span, result);
+      return result;
     },
-  };
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -238,87 +316,103 @@ export function stageVerify(facts: BirdFacts, plan: QueryPlan): {
   verified: VerifiedFacts;
   step: StageStep;
 } {
-  const targets = [
+  return tracedSync(
+    "stage_verify",
+    OpenInferenceSpanKind.CHAIN,
+    {
+      "bird.stage": "verify",
+      "bird.facts.count": facts.facts.length,
+    },
+    (span) => {
+      setInput(span, { facts, plan });
+      const targets = [
     ...plan.species,
     ...plan.comparison_targets,
     ...facts.species,
-  ];
-  const uniqueTargets = [...new Set(targets.map((s) => s.trim()).filter(Boolean))];
+      ];
+      const uniqueTargets = [...new Set(targets.map((s) => s.trim()).filter(Boolean))];
 
-  const kbMatches: string[] = [];
-  const disagreements: VerifiedFacts["disagreements"] = [];
+      const kbMatches: string[] = [];
+      const disagreements: VerifiedFacts["disagreements"] = [];
 
-  for (const name of uniqueTargets) {
-    const bird = findBird(name);
-    if (!bird) continue;
-    kbMatches.push(bird.common_name);
+      for (const name of uniqueTargets) {
+        const bird = findBird(name);
+        if (!bird) continue;
+        kbMatches.push(bird.common_name);
 
-    for (const fact of facts.facts) {
-      const claimLower = fact.claim.toLowerCase();
-      // Light heuristic cross-checks against a few KB fields
-      if (fact.topic === "diet" || claimLower.includes("diet") || claimLower.includes("eat")) {
-        const dietToken = bird.diet.split(/[;,]/)[0]?.toLowerCase() ?? "";
-        if (
-          dietToken.length > 3 &&
-          !claimLower.includes(dietToken.slice(0, 6)) &&
-          fact.source.startsWith("wikipedia")
-        ) {
-          disagreements.push({
-            field: "diet",
-            claim: fact.claim,
-            kb_value: bird.diet,
-            research_value: fact.claim,
-          });
+        for (const fact of facts.facts) {
+          const claimLower = fact.claim.toLowerCase();
+          // Light heuristic cross-checks against a few KB fields
+          if (fact.topic === "diet" || claimLower.includes("diet") || claimLower.includes("eat")) {
+            const dietToken = bird.diet.split(/[;,]/)[0]?.toLowerCase() ?? "";
+            if (
+              dietToken.length > 3 &&
+              !claimLower.includes(dietToken.slice(0, 6)) &&
+              fact.source.startsWith("wikipedia")
+            ) {
+              disagreements.push({
+                field: "diet",
+                claim: fact.claim,
+                kb_value: bird.diet,
+                research_value: fact.claim,
+              });
+            }
+          }
+          if (
+            fact.topic === "conservation" ||
+            claimLower.includes("endangered") ||
+            claimLower.includes("conservation")
+          ) {
+            const status = bird.conservation_status.toLowerCase();
+            const claimSaysEndangered =
+              claimLower.includes("critically endangered") ||
+              claimLower.includes("endangered");
+            const kbSaysOk =
+              status.includes("least concern") || status.includes("recovered");
+            if (claimSaysEndangered && kbSaysOk && fact.source.startsWith("wikipedia")) {
+              disagreements.push({
+                field: "conservation_status",
+                claim: fact.claim,
+                kb_value: bird.conservation_status,
+                research_value: fact.claim,
+              });
+            }
+          }
         }
       }
-      if (
-        fact.topic === "conservation" ||
-        claimLower.includes("endangered") ||
-        claimLower.includes("conservation")
-      ) {
-        const status = bird.conservation_status.toLowerCase();
-        const claimSaysEndangered =
-          claimLower.includes("critically endangered") ||
-          claimLower.includes("endangered");
-        const kbSaysOk =
-          status.includes("least concern") || status.includes("recovered");
-        if (claimSaysEndangered && kbSaysOk && fact.source.startsWith("wikipedia")) {
-          disagreements.push({
-            field: "conservation_status",
-            claim: fact.claim,
-            kb_value: bird.conservation_status,
-            research_value: fact.claim,
-          });
-        }
-      }
-    }
-  }
 
-  // Magic-number confidence (intentional pitfall)
-  let confidence = 0.5;
-  if (kbMatches.length > 0) confidence = 0.9;
-  if (facts.facts.length === 0) confidence = 0.2;
-  if (disagreements.length > 0) confidence = Math.max(0.3, confidence - 0.2);
-  if (kbMatches.length > 0 && facts.facts.length >= 3) confidence = 0.95;
+      // Magic-number confidence (intentional pitfall)
+      let confidence = 0.5;
+      if (kbMatches.length > 0) confidence = 0.9;
+      if (facts.facts.length === 0) confidence = 0.2;
+      if (disagreements.length > 0) confidence = Math.max(0.3, confidence - 0.2);
+      if (kbMatches.length > 0 && facts.facts.length >= 3) confidence = 0.95;
 
-  const verified: VerifiedFacts = {
-    species: facts.species.length ? facts.species : plan.species,
-    facts: facts.facts,
-    sources: facts.sources,
-    kb_matches: kbMatches,
-    disagreements,
-    confidence,
-    research_notes: facts.research_notes,
-  };
+      const verified: VerifiedFacts = {
+        species: facts.species.length ? facts.species : plan.species,
+        facts: facts.facts,
+        sources: facts.sources,
+        kb_matches: kbMatches,
+        disagreements,
+        confidence,
+        research_notes: facts.research_notes,
+      };
 
-  return {
-    verified,
-    step: {
-      stage: "verify",
-      summary: `kb_matches=${kbMatches.length}; disagreements=${disagreements.length}; confidence=${confidence}`,
-      tool_calls: [],
+      const result = {
+        verified,
+        step: {
+          stage: "verify",
+          summary: `kb_matches=${kbMatches.length}; disagreements=${disagreements.length}; confidence=${confidence}`,
+          tool_calls: [],
+        },
+      };
+      span.setAttribute("bird.kb_matches.count", kbMatches.length);
+      span.setAttribute("bird.disagreements.count", disagreements.length);
+      span.setAttribute("bird.confidence", confidence);
+      setOutput(span, result);
+      return result;
     },
-  };
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -331,7 +425,17 @@ export async function stageCompose(
   plan: QueryPlan,
   message: string,
 ): Promise<{ answer: BirdAnswer; step: StageStep }> {
-  const userMessage = `User question: ${message}
+  return traced(
+    "stage_compose",
+    OpenInferenceSpanKind.CHAIN,
+    {
+      "bird.stage": "compose",
+      "bird.confidence": verified.confidence,
+      "bird.sources.count": verified.sources.length,
+    },
+    async (span) => {
+      setInput(span, { message, plan, verified });
+      const userMessage = `User question: ${message}
 
 QueryPlan:
 ${JSON.stringify(plan, null, 2)}
@@ -341,29 +445,35 @@ ${JSON.stringify(verified, null, 2)}
 
 Write a BirdAnswer JSON object.`;
 
-  const { text, toolCalls } = await runToolLoop(
-    client,
-    COMPOSE_SYSTEM,
-    userMessage,
-    COMPOSE_TOOLS,
-  );
-  const data = parseJsonOutput(text, "compose");
-  const parsed = BirdAnswerSchema.parse(data);
-  const answer: BirdAnswer = {
-    ...parsed,
-    confidence: parsed.confidence ?? verified.confidence,
-    sources: parsed.sources.length ? parsed.sources : verified.sources,
-    species: parsed.species.length ? parsed.species : verified.species,
-  };
+      const { text, toolCalls } = await runToolLoop(
+        client,
+        COMPOSE_SYSTEM,
+        userMessage,
+        COMPOSE_TOOLS,
+      );
+      const data = parseJsonOutput(text, "compose");
+      const parsed = BirdAnswerSchema.parse(data);
+      const answer: BirdAnswer = {
+        ...parsed,
+        confidence: parsed.confidence ?? verified.confidence,
+        sources: parsed.sources.length ? parsed.sources : verified.sources,
+        species: parsed.species.length ? parsed.species : verified.species,
+      };
 
-  return {
-    answer,
-    step: {
-      stage: "compose",
-      summary: `answer ${answer.answer.length} chars; sources=${answer.sources.length}`,
-      tool_calls: toolCalls,
+      const result = {
+        answer,
+        step: {
+          stage: "compose",
+          summary: `answer ${answer.answer.length} chars; sources=${answer.sources.length}`,
+          tool_calls: toolCalls,
+        },
+      };
+      span.setAttribute("bird.answer.length", answer.answer.length);
+      span.setAttribute("bird.sources.count", answer.sources.length);
+      setOutput(span, result);
+      return result;
     },
-  };
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -374,7 +484,15 @@ export async function runPipeline(
   message: string,
   history: ChatTurn[] = [],
 ): Promise<ChatResponse> {
-  const trimmed = message.trim();
+  return traced(
+    "bird.pipeline",
+    OpenInferenceSpanKind.AGENT,
+    {
+      "bird.history.turn_count": history.length,
+    },
+    async (span) => {
+      setInput(span, { message, history });
+      const trimmed = message.trim();
   if (!trimmed) {
     throw new UserFacingError("Please ask a question about a bird.");
   }
@@ -399,11 +517,20 @@ export async function runPipeline(
   );
   steps.push(composeStep);
 
-  return {
-    answer: answer.answer,
-    sources: answer.sources,
-    species: answer.species,
-    confidence: answer.confidence,
-    steps,
-  };
+      const response = {
+        answer: answer.answer,
+        sources: answer.sources,
+        species: answer.species,
+        confidence: answer.confidence,
+        steps,
+      };
+      span.setAttribute("bird.steps.count", steps.length);
+      if (typeof response.confidence === "number") {
+        span.setAttribute("bird.confidence", response.confidence);
+      }
+      span.setAttribute("bird.species", response.species);
+      setOutput(span, response);
+      return response;
+    },
+  );
 }
